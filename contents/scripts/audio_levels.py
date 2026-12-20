@@ -52,6 +52,18 @@ def main():
     edges = np.geomspace(55, 10000, bands + 1)
     sample_rate = 22050
     window_sum = float(np.sum(window))
+    freqs = np.fft.rfftfreq(window_size, 1.0 / sample_rate)
+    # Precompute FFT bin slices and pink-noise compensation once rather than
+    # rebuilding boolean masks for every band at 172 Hz.
+    band_slices = []
+    band_comp = []
+    for i in range(bands):
+        lo = int(np.searchsorted(freqs, edges[i], side="left"))
+        hi = int(np.searchsorted(freqs, edges[i + 1], side="left"))
+        band_slices.append((lo, hi))
+        center_hz = float(np.sqrt(edges[i] * edges[i + 1]))
+        band_comp.append(float(3.0 * np.log2(center_hz / 1000.0)))
+    norm_scale = np.sqrt(2.0) / window_sum
     try:
         # Keep parec open for low-latency sampling. When an output file is
         # provided, QML polls the latest atomic snapshot independently of this
@@ -69,32 +81,28 @@ def main():
             filled = min(window_size, filled + hop_size)
             if filled < window_size:
                 continue
-            power = np.abs(np.fft.rfft(audio_window * window))
-            freqs = np.fft.rfftfreq(window_size, 1.0 / sample_rate)
             signal_active = float(np.sqrt(np.mean(audio_window * audio_window))) >= 0.001
-            levels = []
-            for i in range(bands):
-                if not signal_active:
-                    levels.append(0.0)
-                    continue
-                band = power[(freqs >= edges[i]) & (freqs < edges[i + 1])]
-                # Convert spectral energy to an approximate band RMS dBFS.
-                # Absolute dBFS avoids independently normalizing every band,
-                # which made all active bands converge toward maximum height.
-                rms = float(np.sqrt(np.sum(band * band)) * np.sqrt(2.0) / window_sum) if band.size else 0.0
-                dbfs = 20.0 * np.log10(max(rms, 1e-6))
-                # Music naturally carries less energy in upper octaves. Apply
-                # a gentle pink-noise compensation so treble bands stay visible.
-                center_hz = np.sqrt(edges[i] * edges[i + 1])
-                dbfs += 3.0 * np.log2(center_hz / 1000.0)
-                # The old cubic transfer produced values near 0.05 for
-                # ordinary loud audio, so the QML height curve kept the
-                # loudest bands around its center pivot. Use a wider dBFS
-                # window and a gentle power curve instead: typical active
-                # noise now reaches well above center, while the curve still
-                # leaves visible room between near-peak bands.
-                normalized = min(1.0, max(0.0, (dbfs + 55.0) / 55.0))
-                levels.append(round(normalized ** 0.55, 4))
+            if not signal_active:
+                levels = [0.0] * bands
+            else:
+                power = np.abs(np.fft.rfft(audio_window * window))
+                levels = []
+                for i in range(bands):
+                    lo, hi = band_slices[i]
+                    band = power[lo:hi]
+                    # Convert spectral energy to an approximate band RMS dBFS.
+                    # Absolute dBFS avoids independently normalizing every band,
+                    # which made all active bands converge toward maximum height.
+                    rms = float(np.sqrt(np.sum(band * band)) * norm_scale) if band.size else 0.0
+                    dbfs = 20.0 * np.log10(max(rms, 1e-6)) + band_comp[i]
+                    # The old cubic transfer produced values near 0.05 for
+                    # ordinary loud audio, so the QML height curve kept the
+                    # loudest bands around its center pivot. Use a wider dBFS
+                    # window and a gentle power curve instead: typical active
+                    # noise now reaches well above center, while the curve still
+                    # leaves visible room between near-peak bands.
+                    normalized = min(1.0, max(0.0, (dbfs + 55.0) / 55.0))
+                    levels.append(round(normalized ** 0.55, 4))
             frame = json.dumps({"levels": levels, "active": signal_active, "time": time.time()}, separators=(",", ":")) if output_path else json.dumps(levels, separators=(",", ":"))
             if output_path:
                 temporary = output_path + "." + str(os.getpid()) + ".tmp"

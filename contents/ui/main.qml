@@ -61,6 +61,12 @@ PlasmoidItem {
     property string weatherLongitude: plasmoid.configuration.weatherLongitude === undefined ? "-0.1278" : String(plasmoid.configuration.weatherLongitude)
     property bool showWeatherLocation: plasmoid.configuration.showWeatherLocation === undefined ? true : plasmoid.configuration.showWeatherLocation
     property bool locationSettingsOpen: false
+    property real lastWeatherLoadAt: 0
+    property real displayRefreshHz: 165
+    property var workPos: null
+    property var workX: null
+    property var workY: null
+    property int workCount: 0
     readonly property real unit: height / 2
 
     function loadLaunchers() {
@@ -210,81 +216,120 @@ PlasmoidItem {
         if (kind === "soundwave") { audioStartedAt=Date.now(); refreshAudioSinks() }
         persistEquation(); equationMessage = "Applied " + kind + " · x/y units are monitor height ÷ 2."; return true
     }
+    function pointAtHint(distance, hint, outX, outY, outIdx) {
+        var p = sampledPath, len = p ? p.length : 0
+        if (len < 2 || root.pathLength <= 0) { outX[outIdx] = cx; outY[outIdx] = cy; return 0 }
+        var plen = root.pathLength
+        var d = ((distance % plen) + plen) % plen
+        var lo = 0, hi = len - 1
+        if (hint > 0 && hint < len && p[hint - 1].d <= d && d <= p[hint].d) {
+            lo = hint
+        } else if (hint + 1 < len && p[hint].d <= d && d <= p[hint + 1].d) {
+            lo = hint + 1
+        } else {
+            while (lo < hi) {
+                var mid = (lo + hi) >> 1
+                if (p[mid].d < d) lo = mid + 1; else hi = mid
+            }
+        }
+        var b = p[lo], a = p[lo > 0 ? lo - 1 : 0], span = b.d - a.d, f = span ? (d - a.d) / span : 0
+        outX[outIdx] = a.x + (b.x - a.x) * f
+        outY[outIdx] = a.y + (b.y - a.y) * f
+        return lo
+    }
     function pointAt(distance) {
         var p = sampledPath
-        if (!p || p.length < 2) return {x:cx, y:cy}
-        if (root.pathLength <= 0) return {x:cx, y:cy}
-        var d = ((distance % root.pathLength) + root.pathLength) % root.pathLength
-        var lo = 0, hi = p.length-1
-        while (lo < hi) { var mid = Math.floor((lo+hi)/2); if (p[mid].d < d) lo = mid+1; else hi = mid }
-        var b = p[lo], a = p[Math.max(0,lo-1)], span = b.d-a.d, f = span ? (d-a.d)/span : 0
-        return {x:a.x+(b.x-a.x)*f,y:a.y+(b.y-a.y)*f}
+        if (!p || p.length < 2 || root.pathLength <= 0) return {x: cx, y: cy}
+        var tx = [0], ty = [0]
+        pointAtHint(distance, 0, tx, ty, 0)
+        return {x: tx[0], y: ty[0]}
     }
     function rebuildLauncherPositions() {
-        if (pathLength <= 0 || launchers.length === 0) { resolvedPositions=[]; return }
-        var count = launchers.length, positions = [], coordinates=[]
-        for (var k=0;k<count;k++) positions.push((k / Math.max(1,count)) * pathLength + orbitRotation * pathLength / (2*Math.PI))
-        // Resolve visual collisions by moving each pair equally in opposite
-        // directions along the path, keeping their shared midpoint stable.
-        // Cache one screen position per icon per pass. This avoids sampling the
-        // path for every pair, and this solver runs once per frame rather than
-        // once for every delegate.
-        for (var pass=0;equation !== "soundwave" && pass<3;pass++) {
-            var changed=false
-            coordinates=[]
-            for (var c=0;c<count;c++) {
-                var point=pointAt(positions[c])
-                if (equation === "soundwave") point.y=soundwaveY(audioVisualLevels[c]||0)
-                coordinates.push(point)
-            }
-            for (var a=0;a<count;a++) for (var b=a+1;b<count;b++) {
-                var pa=coordinates[a], pb=coordinates[b]
-                var dx=pb.x-pa.x, dy=pb.y-pa.y, distance=Math.hypot(dx,dy), minDistance=90
-                if (distance >= minDistance) continue
-                var delta=positions[b]-positions[a]
-                if (delta > pathLength/2) delta-=pathLength
-                if (delta < -pathLength/2) delta+=pathLength
-                var direction=delta >= 0 ? 1 : -1
-                var push=(minDistance-distance+1)/2
-                positions[a]-=direction*push
-                positions[b]+=direction*push
-                changed=true
+        var count = launchers.length
+        if (pathLength <= 0 || count === 0) { workCount = 0; return }
+        if (!workPos || workPos.length !== count) {
+            workPos = new Float64Array(count)
+            workX = new Float64Array(count)
+            workY = new Float64Array(count)
+        }
+        workCount = count
+        var pos = workPos, wx = workX, wy = workY
+        var plen = pathLength, halfPath = plen * 0.5
+        var rotOffset = orbitRotation * plen / (2 * Math.PI)
+        var step = plen / count
+        for (var k = 0; k < count; k++) pos[k] = k * step + rotOffset
+
+        var minDist = 90, minDistSq = 8100, isSoundwave = (equation === "soundwave")
+        var coordinatesValid = false, hint = 0
+        for (var pass = 0; !isSoundwave && pass < 3; pass++) {
+            var changed = false
+            hint = 0
+            for (var c = 0; c < count; c++) hint = pointAtHint(pos[c], hint, wx, wy, c)
+            coordinatesValid = true
+            for (var a = 0; a < count; a++) {
+                var ax = wx[a], ay = wy[a]
+                for (var b = a + 1; b < count; b++) {
+                    var dx = wx[b] - ax
+                    if (dx >= minDist || dx <= -minDist) continue
+                    var dy = wy[b] - ay
+                    if (dy >= minDist || dy <= -minDist) continue
+                    var d2 = dx * dx + dy * dy
+                    if (d2 >= minDistSq) continue
+                    var distance = Math.sqrt(d2)
+                    var delta = pos[b] - pos[a]
+                    if (delta > halfPath) delta -= plen
+                    if (delta < -halfPath) delta += plen
+                    var direction = delta >= 0 ? 1 : -1
+                    var push = (minDist - distance + 1) * 0.5
+                    pos[a] -= direction * push
+                    pos[b] += direction * push
+                    changed = true
+                    coordinatesValid = false
+                }
             }
             if (!changed) break
         }
-        var result=[]
-        for (var n=0;n<count;n++) {
-            var finalPoint=pointAt(positions[n])
-            if (equation === "soundwave") finalPoint.y=soundwaveY(audioVisualLevels[n]||0)
-            result.push(finalPoint)
+        if (!coordinatesValid || isSoundwave) {
+            hint = 0
+            for (var n = 0; n < count; n++) {
+                hint = pointAtHint(pos[n], hint, wx, wy, n)
+                if (isSoundwave) wy[n] = soundwaveY(audioVisualLevels[n] || 0)
+            }
         }
-        if (equation === "soundwave") {
-            // Softly repel close neighbors over multiple frames. The prior
-            // hard correction snapped icons directly to the full 28px gap.
-            var offsets=audioSpacingOffsets.slice()
-            while (offsets.length<count) offsets.push(0)
-            offsets.length=count
+        if (isSoundwave) {
+            var offsets = audioSpacingOffsets.slice()
+            while (offsets.length < count) offsets.push(0)
+            offsets.length = count
             if (audioSignalActive) {
-                for (var i=0;i<count-1;i++) {
-                    var gap=result[i+1].y+offsets[i+1]-result[i].y-offsets[i]
-                    var magnitude=Math.abs(gap)
-                    if (magnitude>=28) continue
-                    var direction=gap===0 ? (i%2===0 ? 1 : -1) : Math.sign(gap)
-                    var push=Math.min(0.55,(28-magnitude)*0.1)
-                    offsets[i]-=direction*push
-                    offsets[i+1]+=direction*push
+                for (var i = 0; i < count - 1; i++) {
+                    var gap = wy[i + 1] + offsets[i + 1] - wy[i] - offsets[i]
+                    var magnitude = Math.abs(gap)
+                    if (magnitude >= 28) continue
+                    var dir = gap === 0 ? (i % 2 === 0 ? 1 : -1) : Math.sign(gap)
+                    var psh = Math.min(0.55, (28 - magnitude) * 0.1)
+                    offsets[i] -= dir * psh
+                    offsets[i + 1] += dir * psh
                 }
             } else {
-                for (var j=0;j<count;j++) offsets[j]*=0.94
+                for (var j = 0; j < count; j++) offsets[j] *= 0.94
             }
-            audioSpacingOffsets=offsets
-            for (var k=0;k<count;k++) result[k].y+=offsets[k]
+            audioSpacingOffsets = offsets
+            for (var m = 0; m < count; m++) wy[m] += offsets[m]
         }
-        resolvedPositions=result
+        var w = root.width, h = root.height
+        for (var r = 0; r < count; r++) {
+            var item = launcherRepeater.itemAt(r)
+            if (item) {
+                var ix = wx[r], iy = wy[r]
+                item.x = ix - 50
+                item.y = iy - 50
+                item.visible = ix >= 0 && ix <= w && iy >= 0 && iy <= h
+            }
+        }
     }
     function launcherCenter(i) {
-        if (i >= 0 && i < resolvedPositions.length) return resolvedPositions[i]
-        return {x:cx,y:cy}
+        if (i >= 0 && workX && i < workCount) return {x: workX[i], y: workY[i]}
+        return {x: cx, y: cy}
     }
     function soundwaveY(level) {
         // Silence rests on center. Levels use a perceptual dB curve; the
@@ -333,13 +378,20 @@ PlasmoidItem {
             if (["ellipse", "line", "circle", "sine", "spiral", "soundwave"].indexOf(equation) < 0) { equation="ellipse"; persistEquation() }
             sampledPath = buildPath(equation); rebuildLauncherPositions()
         }
-        loadWeather(); refreshAudioSinks()
+        if (root.weatherVisible) loadWeather()
+        refreshAudioSinks()
+        refreshRateProbe.connectSource("kscreen-doctor -j")
     }
     onSampledPathChanged: rebuildLauncherPositions()
     onLaunchersChanged: rebuildLauncherPositions()
     onWidthChanged: sampledPath = buildPath(equation)
     onHeightChanged: sampledPath = buildPath(equation)
-    onWeatherVisibleChanged: { persistVisibility(); sampledPath = buildPath(equation) }
+    onWeatherVisibleChanged: {
+        persistVisibility()
+        sampledPath = buildPath(equation)
+        if (weatherVisible && (lastWeatherLoadAt === 0 || Date.now() - lastWeatherLoadAt >= 900000))
+            loadWeather()
+    }
 
     P5Support.DataSource {
         id: commandRunner
@@ -585,6 +637,7 @@ PlasmoidItem {
                 low = data.daily.temperature_2m_min[0]
                 updatedAt = data.current.time.split("T")[1]
                 statusText = weatherDescription(weatherCode)
+                root.lastWeatherLoadAt = Date.now()
             } catch (e) {
                 statusText = "Forecast data unavailable"
             }
@@ -598,25 +651,47 @@ PlasmoidItem {
         plasmoid.configuration.temperatureUnit = unitName
         loadWeather()
     }
-    Timer { interval: 900000; running: true; repeat: true; onTriggered: root.loadWeather() }
+    Timer { interval: 900000; running: root.weatherVisible; repeat: true; onTriggered: root.loadWeather() }
+
+    P5Support.DataSource {
+        id: refreshRateProbe
+        engine: "executable"
+        connectedSources: []
+        onNewData: function(source, data) {
+            try {
+                if (data && data.stdout) {
+                    var info = JSON.parse(data.stdout)
+                    var outputs = info && info.outputs ? info.outputs : []
+                    var maxHz = 0
+                    for (var i = 0; i < outputs.length; ++i) {
+                        var o = outputs[i]
+                        if (!o.enabled || !o.modes) continue
+                        for (var m = 0; m < o.modes.length; ++m) {
+                            if (String(o.modes[m].id) === String(o.currentModeId) && o.modes[m].refreshRate > maxHz)
+                                maxHz = o.modes[m].refreshRate
+                        }
+                    }
+                    if (maxHz >= 30 && maxHz <= 500) root.displayRefreshHz = maxHz
+                }
+            } catch (e) {}
+            disconnectSource(source)
+        }
+    }
 
     Repeater {
+        id: launcherRepeater
         model: root.launchers
+        onItemAdded: Qt.callLater(root.rebuildLauncherPositions)
         delegate: Item {
             id: launcher
             required property int index
             required property var modelData
-            readonly property var position: root.launcherCenter(index)
             width: 100
             height: 100
-            x: position.x - width / 2
-            y: position.y - height / 2
+            x: root.cx - 50
+            y: root.cy - 50
             Behavior on x { enabled: root.pathTransitioning; NumberAnimation { duration: 650; easing.type: Easing.OutCubic } }
             Behavior on y { enabled: root.pathTransitioning; NumberAnimation { duration: 650; easing.type: Easing.OutCubic } }
-            // Keep the path point visible at the actual screen boundary; the
-            // applet viewport clips only the portion of the 100 px launcher
-            // that extends beyond the edge.
-            visible: position.x >= 0 && position.x <= root.width && position.y >= 0 && position.y <= root.height
 
             Kirigami.Icon {
                 id: appIcon
@@ -866,22 +941,24 @@ PlasmoidItem {
 
     // Smoothly follow the mouse's angular speed, then coast to a stop on release.
     Timer {
-        interval: 6
+        id: orbitAnimation
+        interval: Math.max(4, Math.min(33, Math.floor(1000 / Math.max(30, root.displayRefreshHz))))
         repeat: true
+        property real lastTickMs: 0
         running: Math.abs(root.orbitVelocity) > 0.002 || root.orbitDragging || root.autoRotationRpm > 0
+        onRunningChanged: lastTickMs = running ? Date.now() : 0
         onTriggered: {
+            var now = Date.now()
+            var dt = lastTickMs > 0 ? Math.min(0.05, Math.max(0.001, (now - lastTickMs) / 1000)) : interval / 1000
+            lastTickMs = now
             var target = root.orbitDragging ? root.dragVelocity : 0
-            root.orbitVelocity += (target - root.orbitVelocity) * (root.orbitDragging ? 0.28 : 0.045)
+            var blend = 1 - Math.pow(1 - (root.orbitDragging ? 0.28 : 0.045), dt / 0.006)
+            root.orbitVelocity += (target - root.orbitVelocity) * blend
             if (!root.orbitDragging && Math.abs(root.orbitVelocity) < 0.002)
                 root.orbitVelocity = 0
-            root.orbitRotation += (root.orbitVelocity + root.autoRotationRpm * 2*Math.PI / 60) * interval / 1000
+            root.orbitRotation += (root.orbitVelocity + root.autoRotationRpm * 2 * Math.PI / 60) * dt
+            root.rebuildLauncherPositions()
         }
-    }
-    Timer {
-        interval: 6
-        repeat: true
-        running: Math.abs(root.orbitVelocity) > 0.002 || root.orbitDragging || root.autoRotationRpm > 0
-        onTriggered: root.rebuildLauncherPositions()
     }
 
     // This overlay owns the gesture so the spin continues even when the pointer
